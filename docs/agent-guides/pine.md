@@ -266,8 +266,9 @@ functions and statements change), `reads.rs`, `locate.rs` (the blocks around a r
   bars with a live bar to follow; the live bar reads `1 0 0 1 0 0` (isnew 0 after its first tick). A
   completed candle reads `0 1 1 0 0 1`, or `0 1 1 0 1 1` for the one that is the last confirmed
   history bar. Probes A and B (2026-11-21, NASDAQ:AAPL 1D) read ishistory 0 for the incomplete
-  month; that did not reproduce on any symbol tried, so the rule stays `!isrealtime`. Not checked:
-  replay mode, a 24/7 symbol whose history ends on a closed bar, and the realtime NASDAQ feed.
+  month; that did not reproduce on any symbol tried, so the rule stays `!isrealtime`. Bar replay
+  on BINANCE:BTCUSDT 1D (a realtime feed whose history ends on a replay bar) reads the same
+  `1 0 1 0 0 1` (2026-11-24). Not checked: the realtime NASDAQ feed and intraday replay (paid plans).
   On a stock chart TradingView ends a `lookahead_off` candle with the chart's last session bar of
   it (AAPL 1D, `"1M"`, Oct 30 reads 0 1 1 0 1 though October ends on the 31st); here a candle ends
   at its calendar bucket.

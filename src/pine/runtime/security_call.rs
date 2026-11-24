@@ -47,8 +47,12 @@ struct ChartBar {
     /// When the chart bar closes (exclusive), where its bucket ends: a bar that does not divide the
     /// day is cut at midnight. `i64::MIN` for history before the chart's first bar.
     end: i64,
-    /// Whether the chart bar is the last one (`barstate.islast`).
-    last: bool,
+    /// Where the chart's last bar closes. The candle that holds that instant is the request's last
+    /// bar (`barstate.islast`) from every chart bar it is read on, so a developing candle (`lookahead_on`)
+    /// reads it from all the history bars inside it, not only from the last one (TradingView, probes
+    /// R3 and R4). Known for a history loaded as a whole (`Session::last_bar_time`); a run bar by bar
+    /// knows it only on the chart's last bar.
+    last_end: Option<i64>,
     /// Where the chart's history ends, when it is known: the candle that closed last with it is the
     /// request's last confirmed history bar (`barstate.islastconfirmedhistory`).
     history_end: Option<i64>,
@@ -65,7 +69,7 @@ impl ChartBar {
     const BEFORE_CHART: Self = Self {
         start: i64::MAX,
         end: i64::MIN,
-        last: false,
+        last_end: None,
         history_end: None,
         loaded_end: None,
         realtime: false,
@@ -73,13 +77,25 @@ impl ChartBar {
     };
 
     /// The bar `bar` runs as. `history_end` is `Session::history_end`; without it the chart bar
-    /// that is the last confirmed history one ends the history.
-    fn of(bar: &Kline, seconds: f64, flags: &BarFlags, history_end: Option<i64>) -> Self {
-        let end = Self::end_of(bar, seconds);
+    /// that is the last confirmed history one ends the history. `last_bar_time` is
+    /// `Session::last_bar_time`, the open time of the chart's last bar.
+    fn of(
+        bar: &Kline,
+        seconds: f64,
+        flags: &BarFlags,
+        history_end: Option<i64>,
+        last_bar_time: Option<i64>,
+    ) -> Self {
+        let end = Self::end_of(bar.open_time, seconds);
         Self {
             start: bar.open_time,
             end,
-            last: flags.is_last,
+            last_end: Self::last_end_of(
+                flags.is_last.then_some(end),
+                history_end,
+                last_bar_time,
+                seconds,
+            ),
             history_end: history_end.or(flags.is_last_confirmed_history.then_some(end)),
             loaded_end: history_end,
             realtime: flags.is_realtime,
@@ -88,20 +104,40 @@ impl ChartBar {
     }
 
     /// A confirmed chart bar before the one now running, replayed for a site the call skipped.
-    fn replayed(bar: &Kline, seconds: f64, history_end: Option<i64>) -> Self {
+    fn replayed(
+        bar: &Kline,
+        seconds: f64,
+        history_end: Option<i64>,
+        last_bar_time: Option<i64>,
+    ) -> Self {
         Self {
             start: bar.open_time,
-            end: Self::end_of(bar, seconds),
+            end: Self::end_of(bar.open_time, seconds),
+            last_end: Self::last_end_of(None, history_end, last_bar_time, seconds),
             history_end,
             loaded_end: history_end,
             ..Self::BEFORE_CHART
         }
     }
 
+    /// Where the chart's last bar closes: from the last bar's open time for a history loaded as a
+    /// whole (`history_end` is set), else `on_last_bar`, the end of this bar when it is the last.
+    fn last_end_of(
+        on_last_bar: Option<i64>,
+        history_end: Option<i64>,
+        last_bar_time: Option<i64>,
+        seconds: f64,
+    ) -> Option<i64> {
+        match (history_end, last_bar_time) {
+            (Some(_), Some(open_time)) => Some(Self::end_of(open_time, seconds)),
+            _ => on_last_bar,
+        }
+    }
+
     /// Where the bar closes: the end of its bucket, which is not `open_time + seconds` for a length
     /// that does not divide the day (a 5h bar opened at 20:00 closes at midnight) or a calendar month.
-    fn end_of(bar: &Kline, seconds: f64) -> i64 {
-        time::bucket::end(time::bucket::start(bar.open_time, seconds), seconds)
+    fn end_of(open_time: i64, seconds: f64) -> i64 {
+        time::bucket::end(time::bucket::start(open_time, seconds), seconds)
     }
 
     /// The bar states of `candle`, a candle of `interval` seconds, evaluated for this chart bar.
@@ -120,14 +156,16 @@ impl ChartBar {
     /// incomplete month 0, probes A and B; a developing day on a 4h history reads 1, probe R1).
     fn flags_of(&self, candle: &Kline, interval: f64, commit: bool, is_first: bool) -> BarFlags {
         let candle_end = time::bucket::end(candle.open_time, interval);
-        let holds_last_instant = candle.open_time < self.end && self.end <= candle_end;
+        let holds_last_instant = self
+            .last_end
+            .is_some_and(|last| candle.open_time < last && last <= candle_end);
         let is_realtime = self.realtime && candle_end > self.start;
         let is_last_confirmed_history = self
             .history_end
             .is_some_and(|end| candle_end <= end && time::bucket::end(candle_end, interval) > end);
         BarFlags {
             is_first,
-            is_last: self.last && holds_last_instant,
+            is_last: holds_last_instant,
             is_history: !is_realtime,
             is_realtime,
             is_new: !is_realtime || (self.new && candle.open_time >= self.start),
@@ -644,7 +682,13 @@ impl Session {
             &Step {
                 bar: &bar,
                 confirmed: context.flags.is_confirmed,
-                chart: ChartBar::of(&bar, seconds, &context.flags, self.history_end),
+                chart: ChartBar::of(
+                    &bar,
+                    seconds,
+                    &context.flags,
+                    self.history_end,
+                    self.last_bar_time,
+                ),
                 skipped_after: None,
             },
         )?;
@@ -686,7 +730,7 @@ impl Session {
                 &Step {
                     bar: &bar,
                     confirmed: true,
-                    chart: ChartBar::replayed(&bar, seconds, self.history_end),
+                    chart: ChartBar::replayed(&bar, seconds, self.history_end, self.last_bar_time),
                     skipped_after: Some(skipped_after),
                 },
             )?;
@@ -804,7 +848,13 @@ impl Session {
             self.working.securities.insert(key, state);
             return Ok(result);
         }
-        let chart = ChartBar::of(&bar, self.bar_seconds, &context.flags, self.history_end);
+        let chart = ChartBar::of(
+            &bar,
+            self.bar_seconds,
+            &context.flags,
+            self.history_end,
+            self.last_bar_time,
+        );
         let mut fresh = false;
         if context.flags.is_confirmed {
             let chart_close = chart.end;
@@ -892,7 +942,13 @@ impl Session {
             gaps_on: false,
             foreign: None,
         };
-        let chart = ChartBar::of(&bar, self.bar_seconds, &context.flags, self.history_end);
+        let chart = ChartBar::of(
+            &bar,
+            self.bar_seconds,
+            &context.flags,
+            self.history_end,
+            self.last_bar_time,
+        );
         let mut results = Vec::new();
         let mut index = low;
         while index < candles.len() && candles[index].open_time < end {
@@ -1538,6 +1594,110 @@ mod tests {
         );
         assert_eq!(developing[5], Some(0.0));
         assert_eq!(developing[9], Some(1.0));
+    }
+
+    /// The request's bar states as one number: islast 1, isconfirmed 2, ishistory 4, isrealtime 8,
+    /// islastconfirmedhistory 16, isnew 32 (the masks TradingView probes R3 and R4 read).
+    const BAR_STATES: &str = "states() => (barstate.islast ? 1 : 0) + (barstate.isconfirmed ? 2 : 0) + (barstate.ishistory ? 4 : 0) + (barstate.isrealtime ? 8 : 0) + (barstate.islastconfirmedhistory ? 16 : 0) + (barstate.isnew ? 32 : 0)\n";
+
+    fn request_states(lookahead: &str) -> String {
+        format!(
+            "{BAR_STATES}plot(request.security(syminfo.tickerid, \"1D\", states(), lookahead = barmerge.{lookahead}))"
+        )
+    }
+
+    #[test]
+    fn the_candle_with_the_charts_last_bar_is_the_last_from_every_chart_bar_inside_it() {
+        // TradingView (probes R3, R4, 2026-11-23): the developing candle reads islast 1 on every
+        // history bar inside it, not only on the chart's last bar; a completed candle reads 0.
+        let hours = hourly_chart(0, 30);
+        let on = plotted_as_history(&request_states("lookahead_on"), &hours);
+        assert_eq!(
+            on[5],
+            Some(54.0),
+            "day one closed with the history: 0 1 1 0 1, new"
+        );
+        assert_eq!(on[23], Some(54.0));
+        for hour in [24, 26, 29] {
+            assert_eq!(
+                on[hour],
+                Some(37.0),
+                "hour {hour} is inside the last, incomplete day: islast, ishistory, isnew"
+            );
+        }
+        // Without lookahead a chart bar reads the last completed candle, which is never the last.
+        let off = plotted_as_history(&request_states("lookahead_off"), &hours);
+        assert_eq!(off[29], Some(54.0));
+    }
+
+    #[test]
+    fn the_incomplete_final_candle_of_a_closed_history_is_history_and_not_confirmed() {
+        // TradingView (probes R3-R5, 2026-11-23, XETR:SAP and BATS:AAPL 1D, request "1M"): the final
+        // month reads islast 1, isconfirmed 0, ishistory 1, isrealtime 0 and not the last confirmed
+        // one, from every chart bar inside it. Probes A and B (2026-11-21) read ishistory 0; that did
+        // not reproduce.
+        let flags = |name: &str| {
+            plotted_as_history(
+                &format!(
+                    "plot(request.security(syminfo.tickerid, \"1D\", barstate.{name} ? 1.0 : 0.0, lookahead = barmerge.lookahead_on))"
+                ),
+                &hourly_chart(0, 30),
+            )[27]
+        };
+        assert_eq!(flags("islast"), Some(1.0));
+        assert_eq!(flags("isconfirmed"), Some(0.0));
+        assert_eq!(flags("ishistory"), Some(1.0));
+        assert_eq!(flags("isrealtime"), Some(0.0));
+        assert_eq!(flags("islastconfirmedhistory"), Some(0.0));
+        assert_eq!(flags("isnew"), Some(1.0));
+    }
+
+    /// `source` over `history` loaded as one run with a live bar to follow, then the live bar's
+    /// first tick and a second one.
+    fn plotted_with_a_live_bar(source: &str, history: &[Kline], live: Kline) -> Vec<Option<f64>> {
+        let body = format!("//@version=6\nindicator(\"T\")\n{source}");
+        let program = compiler::compile(&body, Limits::default(), &NoLibraries);
+        let mut session = Session::new(
+            program,
+            HashMap::new(),
+            Limits::default(),
+            None,
+            SymbolInfo::default(),
+            None,
+            None,
+        );
+        session
+            .load_history(history, true, Some(3600.0))
+            .expect("history");
+        for is_new in [true, false] {
+            session
+                .execute(
+                    BarEvent {
+                        candle: live.clone(),
+                        phase: BarPhase::RealtimeTick { is_new },
+                    },
+                    true,
+                    None,
+                )
+                .expect("tick");
+        }
+        session.output().plots[0].values.clone()
+    }
+
+    #[test]
+    fn a_request_with_a_live_bar_reads_history_inside_the_candle_and_realtime_on_the_live_bar() {
+        // TradingView (probe R3, BTCUSDT 4h, request "D" lookahead_on, 2026-11-23): history bars
+        // inside the candle the live bar is in read islast 1, ishistory 1, isnew 1 (37); the live bar
+        // reads islast 1, isrealtime 1 (9); a completed candle reads 54.
+        let values = plotted_with_a_live_bar(
+            &request_states("lookahead_on"),
+            &hourly_chart(0, 29),
+            bar(29 * 3_600_000, 30.0),
+        );
+        assert_eq!(values[5], Some(54.0));
+        assert_eq!(values[26], Some(37.0));
+        assert_eq!(values[28], Some(37.0));
+        assert_eq!(values[29], Some(9.0), "the live bar after its second tick");
     }
 
     #[test]

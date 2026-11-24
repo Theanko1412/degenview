@@ -241,9 +241,12 @@ functions and statements change), `reads.rs`, `locate.rs` (the blocks around a r
   so a request's first candle is bar 0 and `barstate.isfirst` is true on it. `barstate.*` in a request
   follow the chart bar the call runs for (`ChartBar`): realtime when the chart bar is and the
   candle does not end before it opens (an older candle caught up on a live bar is history; a
-  developing candle on a historical bar is history), and `islast` / `islastconfirmedhistory` on the
-  candle that holds the chart bar's final instant, the end of its bucket (a 5h bar opened at 20:00
-  ends at midnight), when the chart bar has them. `islastconfirmedhistory` belongs to the requested
+  developing candle on a historical bar is history), and `islast` on the candle that holds the end
+  of the chart's last bar (`ChartBar::last_end`, from `Session::last_bar_time` once a history was
+  loaded as a whole; a 5h bar opened at 20:00 ends at midnight), from every chart bar that reads it:
+  a developing candle (`lookahead_on`) is the last one on each history bar inside it, a completed
+  one never. A run bar by bar knows the chart's end only on its last bar. `islastconfirmedhistory`
+  belongs to the requested
   series: the last candle that closed by the history's end (`Session::history_end`) whose successor
   ends after it, so a `"1D"` request on a 4h chart has it on yesterday's day (TradingView probe P12,
   2026-11-21). A `"60"` request reads 1 there where TradingView read 0, which splits history from
@@ -256,6 +259,18 @@ functions and statements change), `reads.rs`, `locate.rs` (the blocks around a r
   developing candle (`lookahead_on`) that closes by the history's end (`ChartBar::loaded_end`): the
   candle is complete in the data whichever chart bar reads it. The candle still open at the
   history's end, and one developing in real time, read false (TradingView probes A, B and R1).
+  `barstate.ishistory` is `!isrealtime` for that candle too. TradingView, 2026-11-23 (probes R3, R4,
+  R5; flags islast isconfirmed ishistory isrealtime islastconfirmedhistory isnew), request `"1M"`
+  or `"D"` with `lookahead_on`, from the chart bars inside the final incomplete candle: `1 0 1 0 0 1`
+  on XETR:SAP 1D (exchange closed, last chart bar confirmed), BATS:AAPL 1D and BTCUSDT 4h history
+  bars with a live bar to follow; the live bar reads `1 0 0 1 0 0` (isnew 0 after its first tick). A
+  completed candle reads `0 1 1 0 0 1`, or `0 1 1 0 1 1` for the one that is the last confirmed
+  history bar. Probes A and B (2026-11-21, NASDAQ:AAPL 1D) read ishistory 0 for the incomplete
+  month; that did not reproduce on any symbol tried, so the rule stays `!isrealtime`. Not checked:
+  replay mode, a 24/7 symbol whose history ends on a closed bar, and the realtime NASDAQ feed.
+  On a stock chart TradingView ends a `lookahead_off` candle with the chart's last session bar of
+  it (AAPL 1D, `"1M"`, Oct 30 reads 0 1 1 0 1 though October ends on the 31st); here a candle ends
+  at its calendar bucket.
   `timeframe.change` is false on the first bar of the series it runs on (the chart's,
   or the request's own candles, `series_bars`), TradingView-measured.
   A chart bar completes a higher-timeframe candle when its own end (`ChartBar::end`, the end of its
